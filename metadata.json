@@ -1,0 +1,6 @@
+{
+  "name": "LUDOVERSE 3D",
+  "description": "Premium 3D Carnival Royale board gaming platform with Ludo variants (Classic, Rush, vs Computer, Team Up 2v2, Trap Mode, Practice, Custom Room), Snake & Ladder, Quick Chat reactions, virtual coin wallet, referrals, and live Admin Console synced via Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
