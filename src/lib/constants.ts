@@ -71,6 +71,9 @@ export const BET_BADGES: BetBadgeDef[] = [
 ];
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'avirajsingh5575@gmail.com';
+export const BOOTSTRAPPED_ADMIN_EMAILS: readonly string[] = [
+  'avirajsingh5575@gmail.com',
+];
 export const DEFAULT_INVITE_CODE = 'JOKER01';
 export const WELCOME_BONUS_COINS = 11;
 

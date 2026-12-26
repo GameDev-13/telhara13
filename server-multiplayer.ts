@@ -429,15 +429,53 @@ function cleanupIdleRooms(): void {
   }
 }
 
+const MAX_ACTIVE_ROOMS = 500;
+const MAX_TOTAL_SOCKETS = 1000;
+const socketCreateHits = new Map<string, number[]>();
+
+function isAllowedSocketOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // same-origin / non-browser clients
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const configured = (process.env.APP_URL || '').trim();
+    if (configured) {
+      try {
+        if (parsed.origin === new URL(configured).origin) return true;
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (host.endsWith('.run.app') || host.endsWith('.pages.dev')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function attachMultiplayerServer(httpServer: HttpServer): SocketIOServer {
   const io = new SocketIOServer(httpServer, {
     path: '/api/socket.io',
-    cors: { origin: true, credentials: true },
+    cors: {
+      origin: (origin, cb) => cb(null, isAllowedSocketOrigin(origin)),
+      credentials: false,
+    },
+    maxHttpBufferSize: 16 * 1024,
     transports: ['websocket', 'polling'],
   });
   ioRef = io;
 
-  setInterval(cleanupIdleRooms, 5 * 60 * 1000).unref?.();
+  setInterval(() => {
+    cleanupIdleRooms();
+    const now = Date.now();
+    for (const [sid, hits] of socketCreateHits.entries()) {
+      const fresh = hits.filter((t) => now - t < 60_000);
+      if (fresh.length === 0) socketCreateHits.delete(sid);
+      else socketCreateHits.set(sid, fresh);
+    }
+  }, 5 * 60 * 1000).unref?.();
 
   const emitRoom = (room: MultiplayerRoom) => {
     io.to(room.code).emit('room:update', toSnapshot(room));
@@ -461,6 +499,15 @@ export function attachMultiplayerServer(httpServer: HttpServer): SocketIOServer 
   };
 
   io.on('connection', (socket: Socket) => {
+    if (io.engine.clientsCount > MAX_TOTAL_SOCKETS) {
+      socket.disconnect(true);
+      return;
+    }
+
+    socket.on('disconnect', () => {
+      socketCreateHits.delete(socket.id);
+    });
+
     // CREATE ROOM (Team Code)
     socket.on(
       'room:create',
@@ -478,6 +525,21 @@ export function attachMultiplayerServer(httpServer: HttpServer): SocketIOServer 
         if (!mpConfig.onlineEnabled) {
           ack?.({ ok: false, error: 'Online Multiplayer abhi Admin ne pause kiya hai.' });
           return;
+        }
+        const nowHit = Date.now();
+        const hits = (socketCreateHits.get(socket.id) || []).filter((t) => nowHit - t < 60_000);
+        if (hits.length >= 10) {
+          ack?.({ ok: false, error: 'Too many rooms created. Please wait a minute.' });
+          return;
+        }
+        hits.push(nowHit);
+        socketCreateHits.set(socket.id, hits);
+        if (rooms.size >= MAX_ACTIVE_ROOMS) {
+          cleanupIdleRooms();
+          if (rooms.size >= MAX_ACTIVE_ROOMS) {
+            ack?.({ ok: false, error: 'Server rooms are busy right now. Please retry shortly.' });
+            return;
+          }
         }
         const clientId = sanitizeClientId(payload?.clientId);
         if (!clientId) {

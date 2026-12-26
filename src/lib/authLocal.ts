@@ -41,6 +41,29 @@ async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
+async function hashPasswordPbkdf2(salt: string, password: string): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: enc.encode(salt), iterations: 100000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  const hex = Array.from(new Uint8Array(bits))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `pbkdf2_v2:${hex}`;
+}
+
+async function verifyPasswordHashLocal(salt: string, password: string, storedHash: string): Promise<{ ok: boolean; needsUpgrade: boolean }> {
+  if (storedHash.startsWith('pbkdf2_v2:')) {
+    const computed = await hashPasswordPbkdf2(salt, password);
+    return { ok: computed === storedHash, needsUpgrade: false };
+  }
+  const legacy = await sha256Hex(`${salt}:${password}`);
+  return { ok: legacy === storedHash, needsUpgrade: legacy === storedHash };
+}
+
 function makeSalt(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -235,7 +258,7 @@ export async function registerLocalAccount(input: {
   }
 
   const salt = makeSalt();
-  const passwordHash = await sha256Hex(`${salt}:${password}`);
+  const passwordHash = await hashPasswordPbkdf2(salt, password);
   const referralCode = generateReferralCode(name);
 
   let inviterCredited = false;
@@ -304,9 +327,16 @@ export async function loginLocalAccount(
     };
   }
 
-  const hash = await sha256Hex(`${acc.passwordSalt}:${password}`);
-  if (hash !== acc.passwordHash) {
+  const verify = await verifyPasswordHashLocal(acc.passwordSalt, password, acc.passwordHash);
+  if (!verify.ok) {
     return { ok: false, error: 'Incorrect password. Try again or use Forgot Password.' };
+  }
+  if (verify.needsUpgrade) {
+    const nextSalt = makeSalt();
+    acc.passwordSalt = nextSalt;
+    acc.passwordHash = await hashPasswordPbkdf2(nextSalt, password);
+    map[acc.mobile] = acc;
+    saveLocalAccounts(map);
   }
 
   return { ok: true, account: acc };
@@ -335,7 +365,7 @@ export async function resetLocalPassword(
 
   const salt = makeSalt();
   acc.passwordSalt = salt;
-  acc.passwordHash = await sha256Hex(`${salt}:${newPassword}`);
+  acc.passwordHash = await hashPasswordPbkdf2(salt, newPassword);
   map[acc.mobile] = acc;
   saveLocalAccounts(map);
   return { ok: true };

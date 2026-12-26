@@ -161,6 +161,8 @@ export function AdminCredentialsManagersSection() {
   const [managers, setManagers] = useState<ManagedAccount[]>([]);
   const [envConfigured, setEnvConfigured] = useState(false);
   const [superLoginId, setSuperLoginId] = useState<string | null>(null);
+  const [superUpdatedAt, setSuperUpdatedAt] = useState<number | null>(null);
+  const [showCredPass, setShowCredPass] = useState(false);
   const [loadingManagers, setLoadingManagers] = useState(false);
 
   const [mgrName, setMgrName] = useState('');
@@ -192,6 +194,7 @@ export function AdminCredentialsManagersSection() {
       setHandoverNote(res.data.handoverNote);
       setEnvConfigured(res.data.envConfigured);
       setSuperLoginId(res.data.superAdminLoginId);
+      setSuperUpdatedAt(res.data.superAdminUpdatedAt || null);
       setNewLoginId(res.data.superAdminLoginId || '');
     }
   }, [listManagers]);
@@ -212,8 +215,14 @@ export function AdminCredentialsManagersSection() {
     setUnlockErr('');
     const needsClaim = Boolean(status && !status.envConfigured && !status.claimed);
     if (needsClaim) {
-      if (unlockPass.length < 8) {
-        setUnlockErr('Password must be at least 8 characters.');
+      if (
+        unlockPass.length < 15 ||
+        unlockPass.length > 128 ||
+        !/[A-Za-z]/.test(unlockPass) ||
+        !/\d/.test(unlockPass) ||
+        !unlockPass.includes('@')
+      ) {
+        setUnlockErr('Password must be 15+ characters with at least one letter, one number, and @.');
         return;
       }
       if (unlockPass !== unlockConfirm) {
@@ -303,7 +312,8 @@ export function AdminCredentialsManagersSection() {
         setNewPasswordConfirm('');
         setEnvConfigured(false);
         setSuperLoginId(res.data?.loginId || newLoginId);
-        pushToast('Strong Super Admin ID & Password saved securely!', 'success');
+        setSuperUpdatedAt(Date.now());
+        pushToast('Strong Super Admin ID & Password saved! All older sessions revoked.', 'success');
       } catch {
         setCredBusy(false);
         pushToast('Could not verify Owner Google session. Please try again.', 'error');
@@ -311,9 +321,17 @@ export function AdminCredentialsManagersSection() {
       return;
     }
 
-    if (newPassword && newPassword.length < 8) {
-      pushToast('New password must be at least 8 characters.', 'warning');
-      return;
+    if (newPassword) {
+      const strongOk =
+        newPassword.length >= 15 &&
+        newPassword.length <= 128 &&
+        /[A-Za-z]/.test(newPassword) &&
+        /\d/.test(newPassword) &&
+        newPassword.includes('@');
+      if (!strongOk) {
+        pushToast('New password must be 15+ characters with at least one letter, number, and @.', 'warning');
+        return;
+      }
     }
     if (newPassword && newPassword !== newPasswordConfirm) {
       pushToast('New password and confirm password do not match.', 'warning');
@@ -336,7 +354,8 @@ export function AdminCredentialsManagersSection() {
     setNewPasswordConfirm('');
     setEnvConfigured(false);
     setSuperLoginId(res.data?.loginId || newLoginId);
-    pushToast('Admin ID & Password updated securely!', 'success');
+    setSuperUpdatedAt(Date.now());
+    pushToast('Admin ID & Password updated! All older sessions revoked.', 'success');
   };
 
   const handleSaveHandover = async (nextAway?: boolean) => {
@@ -515,17 +534,18 @@ export function AdminCredentialsManagersSection() {
           </div>
           <div>
             <label className="block text-[11px] text-amber-200/80 mb-1">
-              {needsClaim ? 'New Password (min 8) *' : 'Current Password *'}
+              {needsClaim ? 'New Password (15+ chars: A-Z, 0-9, @) *' : 'Current Password *'}
             </label>
             <div className="relative">
               <input
                 type={showPass ? 'text' : 'password'}
                 required
+                minLength={needsClaim ? 15 : undefined}
                 value={unlockPass}
                 onChange={(e) => setUnlockPass(e.target.value)}
                 autoComplete={needsClaim ? 'new-password' : 'current-password'}
                 className="w-full border rounded-xl px-3.5 py-2 pr-9 text-sm outline-none"
-                placeholder="Password"
+                placeholder={needsClaim ? 'Min 15 chars with A-Z, 0-9, @' : 'Password'}
               />
               <button
                 type="button"
@@ -543,6 +563,7 @@ export function AdminCredentialsManagersSection() {
               <input
                 type={showPass ? 'text' : 'password'}
                 required
+                minLength={15}
                 value={unlockConfirm}
                 onChange={(e) => setUnlockConfirm(e.target.value)}
                 autoComplete="new-password"
@@ -582,22 +603,31 @@ export function AdminCredentialsManagersSection() {
               </h2>
               <p className="text-[11px] text-amber-200/70 mt-0.5">
                 Current Login ID: <span className="font-mono text-amber-300 font-semibold">{superLoginId || session?.loginId}</span>
+                {superUpdatedAt ? (
+                  <span className="block text-[10px] text-amber-200/55 mt-0.5">
+                    Last updated: {new Date(superUpdatedAt).toLocaleString()}
+                  </span>
+                ) : null}
               </p>
             </div>
-            <span className="px-2.5 py-1 rounded-lg text-[10px] font-mono bg-emerald-500/15 border border-emerald-400/35 text-emerald-300">
-              {envConfigured ? 'BOOTSTRAP' : 'HASHED'}
+            <span className="px-2.5 py-1 rounded-lg text-[10px] font-mono bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 shrink-0">
+              {envConfigured ? 'BOOTSTRAP' : 'SCRYPT HASHED'}
             </span>
           </div>
 
           {isOwnerGoogleVerified ? (
             <p className="text-xs text-emerald-200 bg-emerald-500/15 border border-emerald-400/35 rounded-xl px-3.5 py-2.5 leading-relaxed">
-              Verified Owner Google active! Purana password daale bina naya permanent Super Admin ID &amp; strong password set karein (min <strong>15 characters</strong>: alphabet + number + <strong>@</strong>).
+              Verified Owner Google active! Purana password daale bina naya permanent Super Admin ID &amp; strong password set karein. Saving revokes all older sessions.
             </p>
           ) : envConfigured ? (
             <p className="text-xs text-amber-200 bg-amber-400/15 border border-amber-400/35 rounded-xl px-3.5 py-2.5 leading-relaxed">
-              Abhi initial <span className="font-mono">ADMIN_ID</span> / <span className="font-mono">ADMIN_PASSCODE</span> active hai. Niche apna Current Password aur naya ID/Password daal kar save karte hi naya encrypted password turant active ho jayega.
+              Initial bootstrap credentials active. Verify your current password below to save a permanent salted-hash password.
             </p>
-          ) : null}
+          ) : (
+            <p className="text-[11px] text-amber-100/70 bg-black/25 border border-amber-400/20 rounded-xl px-3.5 py-2 leading-relaxed">
+              Updating credentials immediately signs out all other active Super Admin sessions.
+            </p>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -625,41 +655,59 @@ export function AdminCredentialsManagersSection() {
           {!isOwnerGoogleVerified && (
             <div>
               <label className="block text-[11px] text-amber-200/80 mb-1">Current Password *</label>
-              <input
-                type="password"
-                required
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                autoComplete="current-password"
-                placeholder="Verify current password to save changes"
-                className="w-full border rounded-xl px-3.5 py-2 text-xs outline-none"
-              />
+              <div className="relative">
+                <input
+                  type={showCredPass ? 'text' : 'password'}
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder="Verify current password to save changes"
+                  className="w-full border rounded-xl px-3.5 py-2 pr-9 text-xs outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCredPass((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-amber-200/70 hover:text-amber-200 cursor-pointer"
+                  aria-label="Toggle password visibility"
+                >
+                  {showCredPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
             </div>
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] text-amber-200/80 mb-1">
-                {isOwnerGoogleVerified
-                  ? 'New Password (15+ chars: A-Z, 0-9, @) *'
-                  : envConfigured
-                  ? 'New Password *'
+                {isOwnerGoogleVerified || envConfigured
+                  ? 'New Password (15+ chars) *'
                   : 'New Password (leave blank to keep)'}
               </label>
-              <input
-                type="password"
-                required={isOwnerGoogleVerified || envConfigured}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                autoComplete="new-password"
-                placeholder={isOwnerGoogleVerified ? 'Min 15 chars with @ & number' : 'Min 8 characters'}
-                className="w-full border rounded-xl px-3.5 py-2 text-xs outline-none"
-              />
+              <div className="relative">
+                <input
+                  type={showCredPass ? 'text' : 'password'}
+                  required={isOwnerGoogleVerified || envConfigured}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="15+ chars with letter, number & @"
+                  className="w-full border rounded-xl px-3.5 py-2 pr-9 text-xs outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCredPass((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-amber-200/70 hover:text-amber-200 cursor-pointer"
+                  aria-label="Toggle password visibility"
+                >
+                  {showCredPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-[11px] text-amber-200/80 mb-1">Confirm New Password</label>
               <input
-                type="password"
+                type={showCredPass ? 'text' : 'password'}
                 required={isOwnerGoogleVerified || envConfigured || Boolean(newPassword)}
                 value={newPasswordConfirm}
                 onChange={(e) => setNewPasswordConfirm(e.target.value)}
@@ -669,6 +717,30 @@ export function AdminCredentialsManagersSection() {
               />
             </div>
           </div>
+
+          {(isOwnerGoogleVerified || envConfigured || newPassword.length > 0) && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[10.5px] font-medium">
+              {[
+                { ok: newPassword.length >= 15, label: '15+ characters' },
+                { ok: /[A-Za-z]/.test(newPassword), label: 'Has letter' },
+                { ok: /\d/.test(newPassword), label: 'Has number' },
+                { ok: newPassword.includes('@'), label: 'Has @ symbol' },
+                { ok: Boolean(newPassword && newPassword === newPasswordConfirm), label: 'Passwords match' },
+              ].map((rule) => (
+                <span
+                  key={rule.label}
+                  className={`px-2 py-1 rounded-lg border text-center ${
+                    rule.ok
+                      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                      : 'bg-black/25 border-amber-400/15 text-amber-200/55'
+                  }`}
+                >
+                  {rule.ok ? '✓ ' : '· '}
+                  {rule.label}
+                </span>
+              ))}
+            </div>
+          )}
 
           <button
             type="submit"

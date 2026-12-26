@@ -52,6 +52,8 @@ export function PlayerAvatar({
       <img
         src={imgUrl}
         alt={name || 'Player Avatar'}
+        loading="lazy"
+        decoding="async"
         className="w-full h-full object-cover object-top"
       />
     </div>

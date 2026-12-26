@@ -78,6 +78,8 @@ export function AdminWebsiteSettingsPage() {
           <img
             src={site.logoUrl}
             alt="ꪻᴇʟʜᴀʀᴀ 𝓒ʟᴜʙ Logo"
+            loading="lazy"
+            decoding="async"
             className="w-16 h-16 rounded-2xl object-cover ring-2 ring-amber-400/50"
           />
           <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3">

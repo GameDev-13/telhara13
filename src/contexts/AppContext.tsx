@@ -33,7 +33,7 @@ import {
 import {
   BADGES,
   BET_BADGES,
-  BOOTSTRAPPED_ADMIN_EMAIL,
+  BOOTSTRAPPED_ADMIN_EMAILS,
   DAILY_MISSIONS,
   DEFAULT_INVITE_CODE,
   DEFAULT_LOCAL_USER_ID,
@@ -269,6 +269,14 @@ function mergeSettings(raw?: Partial<PlatformSettings> | null): PlatformSettings
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+const profileInitInFlight = new Map<string, Promise<UserProfile | null>>();
+
+function isAlreadyExistsError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  return e.code === 'already-exists' || String(e.message || '').includes('Document already exists');
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -449,67 +457,97 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Strictly allow ONLY the authorized Owner Google account (avirajsingh5575@gmail.com)
+      // Strictly allow ONLY the single authorized Owner Google account (avirajsingh5575@gmail.com)
       let resolvedAdmin = false;
       let resolvedRole: AdminMember['role'] | null = null;
       const normalizedEmail = (user.email || '').trim().toLowerCase();
-      if (user.emailVerified && normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL) {
+      if (user.emailVerified && BOOTSTRAPPED_ADMIN_EMAILS.includes(normalizedEmail)) {
         resolvedAdmin = true;
         resolvedRole = 'super_admin';
       }
       setIsAdmin(resolvedAdmin);
       setAdminRole(resolvedRole);
 
-      // Ensure User Profile exists in Firestore
+      // Ensure User Profile exists in Firestore (deduplicated across StrictMode / rapid auth ticks)
       const userRef = doc(db, 'users', user.uid);
-      try {
+      const ensureProfile = async (): Promise<UserProfile | null> => {
         const snap = await getDoc(userRef);
-        if (!snap.exists()) {
-          const initialName = sanitizeText(user.displayName || user.email?.split('@')[0] || 'Royale Player', 60);
-          const initialProfile: UserProfile = {
-            uid: user.uid,
-            displayName: initialName,
-            avatarId: 'ace',
-            frameId: 'electric',
-            bio: 'Playing Ludo, 3D Chess & Snake & Ladder in ꪻᴇʟʜᴀʀᴀ 𝓒ʟᴜʙ.',
-            referralCode: generateReferralCode(initialName),
-            referredBy: null,
-            coinBalance: 0,
-            wins: 0,
-            losses: 0,
-            gamesPlayed: 0,
-            rushWins: 0,
-            snakeWins: 0,
-            teamWins: 0,
-            capturesTotal: 0,
-            streakDays: 0,
-            lastClaimDate: null,
-            claimedMissions: [],
-            unlockedBadges: [],
-            status: 'active',
-            onlineStatus: 'online',
-            preferences: DEFAULT_PREFS,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+        if (snap.exists()) {
+          const existingData = snap.data() as UserProfile;
+          return {
+            ...existingData,
+            preferences: { ...DEFAULT_PREFS, ...(existingData.preferences || {}) },
           };
-          await setDoc(userRef, initialProfile);
-          // PII-isolated private contact record (attach mobile if already entered on /login)
-          let pendingMobile = '';
-          try {
-            pendingMobile = normalizeMobile(localStorage.getItem(LOCAL_MOBILE_KEY) || '');
-          } catch {
-            pendingMobile = '';
-          }
-          const privPayload: Record<string, unknown> = {
-            uid: user.uid,
-            updatedAt: serverTimestamp(),
-          };
-          if (user.email) privPayload.email = user.email;
-          if (isValidMobile(pendingMobile)) privPayload.mobileNumber = pendingMobile;
-          await setDoc(doc(db, 'users', user.uid, 'private', 'info'), privPayload);
+        }
 
-          // Welcome notification
-          await addDoc(collection(db, 'notifications'), {
+        const initialName = sanitizeText(user.displayName || user.email?.split('@')[0] || 'Royale Player', 60);
+        const initialProfile: UserProfile = {
+          uid: user.uid,
+          displayName: initialName,
+          avatarId: 'ace',
+          frameId: 'electric',
+          bio: 'Playing Ludo, 3D Chess & Snake & Ladder in ꪻᴇʟʜᴀʀᴀ 𝓒ʟᴜʙ.',
+          referralCode: generateReferralCode(initialName),
+          referredBy: null,
+          coinBalance: 0,
+          wins: 0,
+          losses: 0,
+          gamesPlayed: 0,
+          rushWins: 0,
+          snakeWins: 0,
+          teamWins: 0,
+          capturesTotal: 0,
+          streakDays: 0,
+          lastClaimDate: null,
+          claimedMissions: [],
+          unlockedBadges: [],
+          status: 'active',
+          onlineStatus: 'online',
+          preferences: DEFAULT_PREFS,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+        try {
+          await setDoc(userRef, initialProfile);
+        } catch (createErr) {
+          if (isAlreadyExistsError(createErr)) {
+            const retrySnap = await getDoc(userRef);
+            if (retrySnap.exists()) {
+              const existingData = retrySnap.data() as UserProfile;
+              return {
+                ...existingData,
+                preferences: { ...DEFAULT_PREFS, ...(existingData.preferences || {}) },
+              };
+            }
+          }
+          throw createErr;
+        }
+
+        // PII-isolated private contact record (attach mobile if already entered on /login)
+        let pendingMobile = '';
+        try {
+          pendingMobile = normalizeMobile(localStorage.getItem(LOCAL_MOBILE_KEY) || '');
+        } catch {
+          pendingMobile = '';
+        }
+        const privPayload: Record<string, unknown> = {
+          uid: user.uid,
+          updatedAt: serverTimestamp(),
+        };
+        if (user.email) privPayload.email = user.email;
+        if (isValidMobile(pendingMobile)) privPayload.mobileNumber = pendingMobile;
+        try {
+          await setDoc(doc(db, 'users', user.uid, 'private', 'info'), privPayload, { merge: true });
+        } catch (privErr) {
+          if (!isAlreadyExistsError(privErr)) {
+            console.warn('Could not sync private user info:', privErr);
+          }
+        }
+
+        // Deterministic welcome notification ID prevents duplicate docs & long-polling retry errors
+        try {
+          await setDoc(doc(db, 'notifications', `welcome_${user.uid}`), {
             targetUid: user.uid,
             category: 'system',
             title: 'Welcome to ꪻᴇʟʜᴀʀᴀ 𝓒ʟᴜʙ',
@@ -517,14 +555,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             read: false,
             createdAt: serverTimestamp(),
           });
-          setProfile({ ...initialProfile, createdAt: undefined, updatedAt: undefined });
-        } else {
-          const existingData = snap.data() as UserProfile;
-          setProfile({
-            ...existingData,
-            preferences: { ...DEFAULT_PREFS, ...(existingData.preferences || {}) },
-          });
+        } catch (notifErr) {
+          const code = (notifErr as { code?: unknown } | null)?.code;
+          if (!isAlreadyExistsError(notifErr) && code !== 'permission-denied') {
+            console.warn('Could not create welcome notification:', notifErr);
+          }
         }
+
+        return { ...initialProfile, createdAt: undefined, updatedAt: undefined };
+      };
+
+      try {
+        let task = profileInitInFlight.get(user.uid);
+        if (!task) {
+          task = ensureProfile().finally(() => {
+            profileInitInFlight.delete(user.uid);
+          });
+          profileInitInFlight.set(user.uid, task);
+        }
+        const resolved = await task;
+        if (resolved) setProfile(resolved);
       } catch (err) {
         console.error('Failed to initialize user profile:', err);
       }

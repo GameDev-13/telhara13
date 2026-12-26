@@ -601,28 +601,7 @@ export function LudoGame({ config, onlineRoom = null, exitRequestCount = 0, onEx
     setRolling(true);
 
     window.setTimeout(() => {
-      const hasBots = players.some((p) => p.isBot);
-      const isBetMatch = config.mode === 'tournament' && (config.betAmount || 0) > 0 && hasBots;
-      let roll = rollFairDice();
-
-      // Difficulty probability tuning vs Computer Bots:
-      // Bet ON: ~20% user win chance (Bot plays ultra-strong).
-      // Bet OFF (Free): ~80% user win chance (Bot plays relaxed).
-      if (!isOnline && hasBots) {
-        if (currentPlayer.isBot) {
-          if (isBetMatch && Math.random() < 0.36) {
-            roll = Math.random() < 0.65 ? 6 : 5;
-          } else if (!isBetMatch && Math.random() < 0.35) {
-            roll = Math.random() < 0.55 ? 1 : 2;
-          }
-        } else {
-          if (isBetMatch && Math.random() < 0.34) {
-            roll = Math.random() < 0.6 ? 1 : 2;
-          } else if (!isBetMatch && Math.random() < 0.34) {
-            roll = Math.random() < 0.6 ? 6 : 5;
-          }
-        }
-      }
+      const roll = rollFairDice();
 
       setDiceValue(roll);
       setRolling(false);
@@ -651,7 +630,7 @@ export function LudoGame({ config, onlineRoom = null, exitRequestCount = 0, onEx
       setValidTokens(valid);
       setPhase('MOVE');
     }, 400);
-  }, [advanceTurn, applyMove, config.betAmount, config.mode, consecutiveSixes, currentPlayer, isOnline, onlineRoom, phase, players, pushToast, rolling]);
+  }, [advanceTurn, applyMove, consecutiveSixes, currentPlayer, isOnline, onlineRoom, phase, pushToast, rolling]);
 
   const handleTokenClick = useCallback(
     (tokenIdx: number) => {
@@ -666,19 +645,19 @@ export function LudoGame({ config, onlineRoom = null, exitRequestCount = 0, onEx
     [applyMove, diceValue, isOnline, onlineRoom, pushToast]
   );
 
-  // Automated smart AI Bot turn handler (2-4s realistic thinking; Host drives bots in online mode)
+  // Automated smart AI Bot turn handler (Host drives bots in online mode)
   useEffect(() => {
     if (phase === 'VICTORY' || !currentPlayer.isBot || isMoving) return;
     if (isOnline && !isHost) return;
     if (timerRef.current) window.clearTimeout(timerRef.current);
 
-    const thinkDelay = 2000 + Math.floor(Math.random() * 2000); // 2 to 4 sec real thinking
-    const isBetMatch = config.mode === 'tournament' && (config.betAmount || 0) > 0;
+    const isTournamentMatch = config.mode === 'tournament';
+    const thinkDelay = isTournamentMatch
+      ? 1200 + Math.floor(Math.random() * 800)
+      : 2000 + Math.floor(Math.random() * 2000);
     const cappedClassicDiff: BotDifficulty = config.difficulty === 'grandmaster' ? 'tactical' : config.difficulty;
-    const effectiveDifficulty: BotDifficulty = isBetMatch
+    const effectiveDifficulty: BotDifficulty = isTournamentMatch
       ? 'grandmaster'
-      : Math.random() < 0.72
-      ? 'easy'
       : cappedClassicDiff;
 
     if (phase === 'ROLL' && !rolling) {
@@ -698,13 +677,13 @@ export function LudoGame({ config, onlineRoom = null, exitRequestCount = 0, onEx
         } else {
           applyMove(pick, diceValue);
         }
-      }, 950);
+      }, isTournamentMatch ? 650 : 950);
     }
 
     return () => {
       if (timerRef.current) window.clearTimeout(timerRef.current);
     };
-  }, [applyMove, config.betAmount, config.difficulty, currentPlayer, diceValue, isHost, isMoving, isOnline, isTeam, onlineRoom, performRoll, phase, players, rolling, validTokens.length]);
+  }, [applyMove, config.difficulty, config.mode, currentPlayer, diceValue, isHost, isMoving, isOnline, isTeam, onlineRoom, performRoll, phase, players, rolling, validTokens.length]);
 
   // Open Quit / Restart modal when device/browser Back is pressed mid-match
   useEffect(() => {

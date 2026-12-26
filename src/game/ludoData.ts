@@ -156,26 +156,63 @@ export function pickBotMove(
 
   const isGrandmaster = difficulty === 'grandmaster';
 
+  const isEnemy = (opp: LudoPlayerState): boolean => {
+    if (opp.color === player.color) return false;
+    if (isTeamMode && TEAM_PARTNER[player.color] === opp.color) return false;
+    return true;
+  };
+
   const countThreatsAt = (trackIdx: number): number => {
     if (SAFE_TRACK_INDICES.has(trackIdx)) return 0;
     let threats = 0;
     for (const opp of allPlayers) {
-      if (opp.color === player.color) continue;
-      if (isTeamMode && TEAM_PARTNER[player.color] === opp.color) continue;
+      if (!isEnemy(opp)) continue;
+      const w = opp.isBot ? 1 : 1.75;
       for (const os of opp.tokens) {
         if (os < 0 || os > 50) continue;
         const oppTrack = getTrackIndex(opp.color, os)!;
         const dist = (trackIdx - oppTrack + 52) % 52;
         if (dist >= 1 && dist <= 6) {
-          threats += opp.isBot ? 1 : 1.6;
+          threats += w;
         }
       }
     }
     return threats;
   };
 
+  const countSecondaryThreatsAt = (trackIdx: number): number => {
+    if (SAFE_TRACK_INDICES.has(trackIdx)) return 0;
+    let farThreats = 0;
+    for (const opp of allPlayers) {
+      if (!isEnemy(opp)) continue;
+      const w = opp.isBot ? 0.25 : 0.45;
+      const oppStart = START_INDEX[opp.color];
+      const startDist = (trackIdx - oppStart + 52) % 52;
+      // Enemy sitting in base can roll 6 then reach 1..6 tiles ahead of their start
+      if (opp.tokens.some((os) => os === -1) && startDist >= 1 && startDist <= 6) {
+        farThreats += opp.isBot ? 0.2 : 0.35;
+      }
+      for (const os of opp.tokens) {
+        if (os < 0 || os > 50) continue;
+        const oppTrack = getTrackIndex(opp.color, os)!;
+        const dist = (trackIdx - oppTrack + 52) % 52;
+        if (dist >= 7 && dist <= 12) {
+          farThreats += w;
+        }
+      }
+    }
+    return farThreats;
+  };
+
+  const activeCount = player.tokens.filter((t) => t >= 0 && t < MAX_STEP).length;
+  const exposedOwnCount = player.tokens.filter((t) => {
+    if (t < 0 || t > 50) return false;
+    const tr = getTrackIndex(player.color, t)!;
+    return !SAFE_TRACK_INDICES.has(tr);
+  }).length;
+
   let bestIdx = valid[0];
-  let bestScore = -9999;
+  let bestScore = -99999;
 
   for (const idx of valid) {
     const step = player.tokens[idx];
@@ -183,96 +220,154 @@ export function pickBotMove(
 
     if (step === -1 && roll === 6) {
       const startTrack = START_INDEX[player.color];
-      const activeCount = player.tokens.filter((t) => t >= 0 && t < MAX_STEP).length;
-      score += isGrandmaster ? (activeCount === 0 ? 115 : activeCount === 1 ? 82 : 58) : 34;
-      // Extra bonus if exiting base captures an enemy token on start square
+      // Prioritize unlocking early tokens while keeping enough active runners
+      score += isGrandmaster
+        ? activeCount === 0
+          ? 240
+          : activeCount === 1
+          ? 125
+          : activeCount === 2
+          ? 78
+          : 48
+        : 34;
+
+      // Capture bonus if exiting onto an occupied start square (if ever unprotected)
       for (const opp of allPlayers) {
-        if (opp.color === player.color) continue;
-        if (isTeamMode && TEAM_PARTNER[player.color] === opp.color) continue;
+        if (!isEnemy(opp)) continue;
         if (opp.tokens.some((os) => os >= 0 && os <= 50 && getTrackIndex(opp.color, os) === startTrack)) {
-          score += isGrandmaster ? 120 : 60;
+          score += isGrandmaster ? 160 : 60;
+        }
+      }
+
+      // Bonus if an opponent is sitting 1..6 tiles ahead of our start square (immediate hunting setup)
+      if (isGrandmaster) {
+        for (const opp of allPlayers) {
+          if (!isEnemy(opp)) continue;
+          for (const os of opp.tokens) {
+            if (os < 0 || os > 50) continue;
+            const oppTrack = getTrackIndex(opp.color, os)!;
+            if (SAFE_TRACK_INDICES.has(oppTrack)) continue;
+            const ahead = (oppTrack - startTrack + 52) % 52;
+            if (ahead >= 1 && ahead <= 6) {
+              score += (opp.isBot ? 18 : 34) + os * 0.45;
+            }
+          }
         }
       }
     } else {
       const nextStep = step + roll;
       const curTrack = step >= 0 && step <= 50 ? getTrackIndex(player.color, step) : null;
       const curThreat = curTrack !== null ? countThreatsAt(curTrack) : 0;
+      const curSafe = curTrack !== null && SAFE_TRACK_INDICES.has(curTrack);
 
       if (nextStep === MAX_STEP) {
-        // Reaching home grants a bonus roll + guarantees safety
-        score += isGrandmaster ? 180 : 95;
+        // Reaching exact home grants a bonus roll + guarantees victory progress
+        score += isGrandmaster ? 260 : 95;
       } else if (nextStep >= 51) {
-        // Safe home stretch! Massive bonus for escaping outer-track danger
-        score += isGrandmaster ? 78 + (nextStep - 50) * 8 + curThreat * 28 : 42 + nextStep * 0.4;
+        // Safe home stretch — massive priority for escaping outer-track danger forever
+        const alreadyInHome = step >= 51;
+        score += isGrandmaster
+          ? (alreadyInHome ? 55 : 135) + (nextStep - 50) * 14 + curThreat * 42 + step * 0.9
+          : 42 + nextStep * 0.4;
       } else {
         const nextTrack = getTrackIndex(player.color, nextStep)!;
         const nextThreat = countThreatsAt(nextTrack);
+        const nextFarThreat = isGrandmaster ? countSecondaryThreatsAt(nextTrack) : 0;
+        const nextSafe = SAFE_TRACK_INDICES.has(nextTrack);
 
-        // Moving out of danger saves high-progress tokens
+        // Moving out of immediate danger saves high-progress tokens
         if (curThreat > 0 && nextThreat === 0) {
-          score += isGrandmaster ? 48 + step * 1.15 : 18;
+          score += isGrandmaster ? 72 + step * 1.65 : 18;
+        } else if (curThreat > 0 && nextThreat < curThreat) {
+          score += isGrandmaster ? 34 + step * 0.8 : 8;
         }
-        // Entering danger penalizes risking advanced tokens
+
+        // Entering danger heavily penalizes risking advanced tokens (especially lone runner)
         if (nextThreat > 0) {
-          score -= isGrandmaster ? (26 + step * 1.05) * nextThreat : 10 * nextThreat;
+          const loneRunnerMult = isGrandmaster && exposedOwnCount <= 1 && step >= 20 ? 1.35 : 1;
+          score -= isGrandmaster
+            ? (38 + step * 1.35) * nextThreat * loneRunnerMult
+            : 10 * nextThreat;
+        }
+        if (isGrandmaster && nextFarThreat > 0 && !nextSafe) {
+          score -= (10 + step * 0.35) * nextFarThreat;
         }
 
         // Safe star and start sanctuary bonus
-        if (SAFE_TRACK_INDICES.has(nextTrack)) {
-          score += isGrandmaster ? 42 + (curThreat > 0 ? 35 : 0) : 26;
+        if (nextSafe) {
+          score += isGrandmaster ? 58 + (curThreat > 0 ? 48 : 0) + (curSafe ? -14 : 0) : 26;
+        } else if (curSafe && isGrandmaster && nextThreat > 0) {
+          // Do not leave a safe tile into immediate danger unless scoring a capture
+          score -= 34 + step * 0.45;
         }
 
-        // Blocking bonus: stacking two own tokens on same safe/tactical tile
+        // Blocking bonus: stacking two own tokens on a safe sanctuary tile
         const matesOnTile = player.tokens.filter(
           (ms, mIdx) => mIdx !== idx && ms >= 0 && ms <= 50 && getTrackIndex(player.color, ms) === nextTrack
         ).length;
-        if (matesOnTile > 0 && SAFE_TRACK_INDICES.has(nextTrack)) {
-          score += isGrandmaster ? 16 : 6;
+        if (matesOnTile > 0 && nextSafe) {
+          score += isGrandmaster ? 22 : 6;
         }
 
-        // Capture evaluation — prioritize capturing furthest-advanced human tokens!
-        if (!SAFE_TRACK_INDICES.has(nextTrack)) {
+        // Capture evaluation — ruthlessly intercept furthest-advanced human tokens!
+        if (!nextSafe) {
+          let totalKillScore = 0;
           for (const opp of allPlayers) {
-            if (opp.color === player.color) continue;
-            if (isTeamMode && TEAM_PARTNER[player.color] === opp.color) continue;
+            if (!isEnemy(opp)) continue;
             let bestCapturedStep = -1;
+            let capturedCount = 0;
             opp.tokens.forEach((os) => {
               if (os >= 0 && os <= 50 && getTrackIndex(opp.color, os) === nextTrack) {
+                capturedCount += 1;
                 if (os > bestCapturedStep) bestCapturedStep = os;
               }
             });
             if (bestCapturedStep >= 0) {
-              const targetWeight = opp.isBot ? 1 : 1.45;
-              const killValue = (130 + bestCapturedStep * 2.2) * targetWeight;
-              score += isGrandmaster ? killValue : difficulty === 'tactical' ? 76 + bestCapturedStep * 0.8 : 50;
+              const targetWeight = opp.isBot ? 1 : 1.65;
+              const lateGamePanic = bestCapturedStep >= 35 ? 115 : bestCapturedStep >= 22 ? 45 : 0;
+              const killValue = (165 + bestCapturedStep * 3.1 + lateGamePanic + (capturedCount - 1) * 90) * targetWeight;
+              totalKillScore += isGrandmaster
+                ? killValue
+                : difficulty === 'tactical'
+                ? 76 + bestCapturedStep * 0.8
+                : 50;
             }
           }
+          score += totalKillScore;
         }
 
-        // Stalking bonus in Grandmaster: position 1..5 tiles behind an exposed opponent
+        // Grandmaster stalking bonus: position 1..6 tiles behind exposed enemy (extra turn pressure)
         if (isGrandmaster && nextThreat === 0) {
           for (const opp of allPlayers) {
-            if (opp.color === player.color) continue;
-            if (isTeamMode && TEAM_PARTNER[player.color] === opp.color) continue;
+            if (!isEnemy(opp)) continue;
             for (const os of opp.tokens) {
               if (os < 0 || os > 50) continue;
               const oppTrack = getTrackIndex(opp.color, os)!;
               if (SAFE_TRACK_INDICES.has(oppTrack)) continue;
               const dist = (oppTrack - nextTrack + 52) % 52;
               if (dist >= 1 && dist <= 6) {
-                score += (opp.isBot ? 12 : 24) + os * 0.3;
+                const urgency = os >= 35 ? 28 : 0;
+                score += (opp.isBot ? 14 : 30) + os * 0.45 + urgency;
               }
             }
           }
         }
+
+        // Bonus for keeping tokens spread outside the danger shadow of a mate
+        if (isGrandmaster && nextStep > 45) {
+          score += (nextStep - 44) * 9;
+        }
       }
 
-      // General forward progress urgency
-      score += step * (isGrandmaster ? 0.65 : 0.35) + roll * 0.85;
+      // Forward progress urgency — favors finishing runners cleanly
+      score += step * (isGrandmaster ? 0.85 : 0.35) + roll * 1.1;
     }
 
     if (difficulty === 'balanced') score += (Math.random() - 0.5) * 14;
-    if (score > bestScore) {
+    if (
+      score > bestScore ||
+      (isGrandmaster && score === bestScore && player.tokens[idx] > player.tokens[bestIdx])
+    ) {
       bestScore = score;
       bestIdx = idx;
     }

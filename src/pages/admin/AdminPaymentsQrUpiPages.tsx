@@ -266,7 +266,7 @@ export function AdminQrPage() {
             <div className="w-full pt-3 border-t border-amber-400/20 flex flex-col items-center gap-2">
               <p className="text-[11px] text-amber-200/75">Optional Static Admin QR Image</p>
               <div className="rounded-xl bg-white p-2 w-28 h-28 flex items-center justify-center">
-                <img src={qrCodeUrl} alt={qrLabel} referrerPolicy="no-referrer" className="w-full h-full object-contain" />
+                <img src={qrCodeUrl} alt={qrLabel} loading="lazy" decoding="async" referrerPolicy="no-referrer" className="w-full h-full object-contain" />
               </div>
             </div>
           )}

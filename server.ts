@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import type { NextFunction, Request, Response } from 'express';
 import {
@@ -61,6 +62,7 @@ interface StoredSuperAdmin {
   loginId: string;
   displayName: string;
   cred: StoredCredential;
+  credVersion?: number;
   updatedAt: number;
 }
 
@@ -73,6 +75,7 @@ interface StoredManager {
   shiftNote: string;
   permissions: string[];
   cred: StoredCredential;
+  credVersion?: number;
   createdAt: number;
   updatedAt: number;
   lastLoginAt: number | null;
@@ -90,6 +93,7 @@ interface TokenPayload {
   loginId: string;
   displayName: string;
   role: 'super_admin' | 'manager';
+  cv?: number;
   exp: number;
 }
 
@@ -113,13 +117,22 @@ function ensureSafeDataPath(target: string): void {
   }
 }
 
+let adminStoreCache: { value: AdminAuthStore; mtimeMs: number } | null = null;
+
 function readStore(): AdminAuthStore {
   ensureSafeDataPath(AUTH_STORE_FILE);
   try {
-    if (!fs.existsSync(AUTH_STORE_FILE)) return defaultStore();
+    if (!fs.existsSync(AUTH_STORE_FILE)) {
+      adminStoreCache = null;
+      return defaultStore();
+    }
+    const stat = fs.statSync(AUTH_STORE_FILE);
+    if (adminStoreCache && adminStoreCache.mtimeMs === stat.mtimeMs) {
+      return adminStoreCache.value;
+    }
     const raw = fs.readFileSync(AUTH_STORE_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<AdminAuthStore>;
-    return {
+    const normalized: AdminAuthStore = {
       superAdmin: parsed.superAdmin || null,
       managers: Array.isArray(parsed.managers) ? parsed.managers : [],
       ownerAway: Boolean(parsed.ownerAway),
@@ -128,6 +141,8 @@ function readStore(): AdminAuthStore {
           ? parsed.handoverNote.slice(0, 300)
           : defaultStore().handoverNote,
     };
+    adminStoreCache = { value: normalized, mtimeMs: stat.mtimeMs };
+    return normalized;
   } catch {
     return defaultStore();
   }
@@ -139,6 +154,11 @@ function writeStore(store: AdminAuthStore): void {
   const tmpFile = `${AUTH_STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), { mode: 0o600 });
   fs.renameSync(tmpFile, AUTH_STORE_FILE);
+  try {
+    adminStoreCache = { value: store, mtimeMs: fs.statSync(AUTH_STORE_FILE).mtimeMs };
+  } catch {
+    adminStoreCache = null;
+  }
 }
 
 function hashPassword(password: string): StoredCredential {
@@ -197,6 +217,22 @@ function sanitizeLoginId(raw: unknown): string {
 
 function isValidLoginId(id: string): boolean {
   return id.length >= 3 && id.length <= 80 && /^[a-z0-9._@+\-]+$/i.test(id);
+}
+
+function validateStrongAdminPassword(password: string): string | null {
+  if (password.length < 15 || password.length > 128) {
+    return 'Password must be between 15 and 128 characters.';
+  }
+  if (!/[A-Za-z]/.test(password)) {
+    return 'Password must include at least one letter.';
+  }
+  if (!/\d/.test(password)) {
+    return 'Password must include at least one number.';
+  }
+  if (!password.includes('@')) {
+    return 'Password must include at least one @ symbol.';
+  }
+  return null;
 }
 
 function sanitizeText(raw: unknown, maxLen: number): string {
@@ -265,11 +301,17 @@ function resolveSession(req: Request): (TokenPayload & { permissions: string[]; 
   const payload = verifyToken(token);
   if (!payload) return null;
   if (payload.role === 'super_admin') {
+    const store = readStore();
+    const expectedCv = store.superAdmin?.credVersion ?? 0;
+    if (store.superAdmin && (payload.cv ?? 0) !== expectedCv) {
+      return null;
+    }
     return { ...payload, permissions: Array.from(ALLOWED_PERMISSION_KEYS) };
   }
   const store = readStore();
   const mgr = store.managers.find((m) => m.id === payload.sub);
   if (!mgr || mgr.status !== 'active') return null;
+  if ((payload.cv ?? 0) !== (mgr.credVersion ?? 0)) return null;
   return {
     ...payload,
     loginId: mgr.loginId,
@@ -307,7 +349,10 @@ function loadFirebaseProjectId(): string {
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
-const OWNER_ADMIN_EMAIL = (process.env.OWNER_ADMIN_EMAIL || 'avirajsingh5575@gmail.com').trim().toLowerCase();
+const OWNER_ADMIN_EMAILS = (process.env.OWNER_ADMIN_EMAIL || 'avirajsingh5575@gmail.com')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
 
 let certCache: { certs: Record<string, string>; expiresAt: number } | null = null;
 
@@ -335,7 +380,7 @@ function base64UrlDecode(segment: string): Buffer {
 }
 
 async function verifyFirebaseOwnerIdToken(idToken: string): Promise<{ email: string; name: string } | null> {
-  if (!FIREBASE_PROJECT_ID || !OWNER_ADMIN_EMAIL) return null;
+  if (!FIREBASE_PROJECT_ID || OWNER_ADMIN_EMAILS.length === 0) return null;
   const parts = idToken.split('.');
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
@@ -385,7 +430,8 @@ async function verifyFirebaseOwnerIdToken(idToken: string): Promise<{ email: str
   if (payload.email_verified !== true || typeof payload.email !== 'string') return null;
 
   const verifiedEmail = payload.email.trim().toLowerCase();
-  if (!timingSafeTextEqual(verifiedEmail, OWNER_ADMIN_EMAIL)) {
+  const isOwnerMatch = OWNER_ADMIN_EMAILS.some((allowed) => timingSafeTextEqual(verifiedEmail, allowed));
+  if (!isOwnerMatch) {
     return null;
   }
 
@@ -399,7 +445,110 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Security headers (iframe-safe: omits X-Frame-Options; COOP preserves Google Sign-In popup)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (IS_PROD) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' data: https://fonts.gstatic.com",
+          "img-src 'self' data: blob: https:",
+          "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://ifsc.razorpay.com wss: ws:",
+          "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
+          "object-src 'none'",
+          "base-uri 'self'",
+        ].join('; ')
+      );
+    }
+    next();
+  });
+
+  // Zero-dependency Brotli / GZIP compression for text, JSON, JS, CSS, HTML & SVG (>= 1 KB)
+  app.use((req, res, next) => {
+    if (req.path === '/api/admin/stream' || req.method === 'HEAD') {
+      next();
+      return;
+    }
+    const accept = String(req.headers['accept-encoding'] || '');
+    const useBr = accept.includes('br');
+    const useGzip = !useBr && accept.includes('gzip');
+    if (!useBr && !useGzip) {
+      next();
+      return;
+    }
+    const origSend = res.send.bind(res);
+    res.send = (body?: unknown): Response => {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return origSend(body);
+      }
+      const ctype = String(res.getHeader('Content-Type') || '');
+      const isCompressible = /json|text|javascript|ecmascript|css|svg|xml/i.test(ctype);
+      if (!isCompressible || body === undefined || body === null) {
+        return origSend(body);
+      }
+      const buf = Buffer.isBuffer(body)
+        ? body
+        : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+      if (buf.length < 1024) {
+        return origSend(body);
+      }
+      try {
+        const compressed = useBr
+          ? zlib.brotliCompressSync(buf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : zlib.gzipSync(buf, { level: 6 });
+        res.setHeader('Content-Encoding', useBr ? 'br' : 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(compressed.length));
+        return origSend(compressed);
+      } catch {
+        return origSend(body);
+      }
+    };
+    next();
+  });
+
   app.use(express.json({ limit: '64kb' }));
+
+  // Public lightweight health-check endpoint (no secrets or internal paths)
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      status: 'ok',
+      uptimeSec: Math.floor(process.uptime()),
+      timestamp: Date.now(),
+    });
+  });
+
+  // Never allow browsers or proxies to cache sensitive auth/admin/demo API payloads
+  app.use(['/api/admin', '/api/demo', '/api/auth'], (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // Global baseline API rate limit (excludes SSE stream & health check)
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/admin/stream' || req.path === '/health') {
+      next();
+      return;
+    }
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`global_api:${ip}`, 240, 60 * 1000)) {
+      res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+      return;
+    }
+    next();
+  });
 
   app.get('/api/admin/auth/status', (_req, res) => {
     const store = readStore();
@@ -444,14 +593,16 @@ async function startServer() {
         res.status(400).json({ error: 'Enter a valid Admin ID (3–80 chars: letters, numbers, . _ - @).' });
         return;
       }
-      if (password.length < 8 || password.length > 128) {
-        res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      const passErr = validateStrongAdminPassword(password);
+      if (passErr) {
+        res.status(400).json({ error: passErr });
         return;
       }
       store.superAdmin = {
         loginId,
         displayName,
         cred: hashPassword(password),
+        credVersion: 1,
         updatedAt: Date.now(),
       };
       writeStore(store);
@@ -461,6 +612,7 @@ async function startServer() {
         loginId,
         displayName,
         role: 'super_admin',
+        cv: 1,
         exp: Date.now() + SESSION_TTL_MS,
       };
       res.status(201).json({
@@ -504,6 +656,7 @@ async function startServer() {
           loginId: store.superAdmin.loginId,
           displayName: store.superAdmin.displayName,
           role: 'super_admin',
+          cv: store.superAdmin.credVersion ?? 0,
           exp: Date.now() + SESSION_TTL_MS,
         };
         res.json({
@@ -569,6 +722,7 @@ async function startServer() {
         loginId: mgr.loginId,
         displayName: mgr.displayName,
         role: 'manager',
+        cv: mgr.credVersion ?? 0,
         exp: Date.now() + SESSION_TTL_MS,
       };
       res.json({
@@ -613,6 +767,7 @@ async function startServer() {
         loginId: owner.email,
         displayName: owner.name,
         role: 'super_admin',
+        cv: store.superAdmin?.credVersion ?? 0,
         exp: Date.now() + SESSION_TTL_MS,
       };
       res.json({
@@ -655,6 +810,11 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/change-credentials', requireSuperAdmin, (req: AuthedRequest, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(`change_creds:${ip}`, 10)) {
+      res.status(429).json({ error: 'Too many credential change attempts. Please wait 5 minutes.' });
+      return;
+    }
     const store = readStore();
     const envAdmin = getEnvAdminCreds();
     if (!store.superAdmin && !envAdmin) {
@@ -678,7 +838,7 @@ async function startServer() {
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
     if (!isValidLoginId(nextLoginId)) {
-      res.status(400).json({ error: 'New Admin ID must be 3–80 valid characters.' });
+      res.status(400).json({ error: 'New Admin ID must be 3–80 valid characters (letters, numbers, . _ - @).' });
       return;
     }
     if (store.managers.some((m) => m.loginId === nextLoginId)) {
@@ -686,19 +846,25 @@ async function startServer() {
       return;
     }
     if (!store.superAdmin && !newPassword) {
-      res.status(400).json({ error: 'Enter a new password (8–128 characters) to complete password setup.' });
+      res.status(400).json({ error: 'Enter a new strong password (15+ chars with letter, number, and @) to complete setup.' });
       return;
     }
-    if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) {
-      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
-      return;
+    if (newPassword) {
+      const passErr = validateStrongAdminPassword(newPassword);
+      if (passErr) {
+        res.status(400).json({ error: passErr });
+        return;
+      }
     }
 
+    const nextCv = (store.superAdmin?.credVersion ?? 0) + 1;
+    const now = Date.now();
     store.superAdmin = {
       loginId: nextLoginId,
       displayName: nextDisplayName,
       cred: newPassword ? hashPassword(newPassword) : store.superAdmin!.cred,
-      updatedAt: Date.now(),
+      credVersion: nextCv,
+      updatedAt: now,
     };
     writeStore(store);
 
@@ -707,10 +873,12 @@ async function startServer() {
       loginId: nextLoginId,
       displayName: nextDisplayName,
       role: 'super_admin',
-      exp: Date.now() + SESSION_TTL_MS,
+      cv: nextCv,
+      exp: now + SESSION_TTL_MS,
     };
     res.json({
       token: signToken(payload),
+      superAdminUpdatedAt: now,
       session: {
         sub: payload.sub,
         loginId: payload.loginId,
@@ -757,24 +925,20 @@ async function startServer() {
         res.status(409).json({ error: 'This ID is already used by a Manager account.' });
         return;
       }
-      const hasStrongPolicy =
-        newPassword.length >= 15 &&
-        newPassword.length <= 128 &&
-        /[A-Za-z]/.test(newPassword) &&
-        /\d/.test(newPassword) &&
-        newPassword.includes('@');
-      if (!hasStrongPolicy) {
-        res.status(400).json({
-          error: 'Password kam se kam 15 characters ka hona zaroori hai — jisme alphabet, number, aur @ symbol hona chahiye.',
-        });
+      const passErr = validateStrongAdminPassword(newPassword);
+      if (passErr) {
+        res.status(400).json({ error: passErr });
         return;
       }
 
+      const nextCv = (store.superAdmin?.credVersion ?? 0) + 1;
+      const now = Date.now();
       store.superAdmin = {
         loginId: nextLoginId,
         displayName: nextDisplayName,
         cred: hashPassword(newPassword),
-        updatedAt: Date.now(),
+        credVersion: nextCv,
+        updatedAt: now,
       };
       writeStore(store);
 
@@ -783,10 +947,12 @@ async function startServer() {
         loginId: nextLoginId,
         displayName: nextDisplayName,
         role: 'super_admin',
-        exp: Date.now() + SESSION_TTL_MS,
+        cv: nextCv,
+        exp: now + SESSION_TTL_MS,
       };
       res.json({
         token: signToken(payload),
+        superAdminUpdatedAt: now,
         session: {
           sub: payload.sub,
           loginId: payload.loginId,
@@ -811,6 +977,7 @@ async function startServer() {
       handoverNote: store.handoverNote,
       envConfigured: Boolean(envAdmin && !store.superAdmin),
       superAdminLoginId: store.superAdmin?.loginId || envAdmin?.loginId || null,
+      superAdminUpdatedAt: store.superAdmin?.updatedAt || null,
     });
   });
 
@@ -856,6 +1023,7 @@ async function startServer() {
       shiftNote,
       permissions,
       cred: hashPassword(password),
+      credVersion: 1,
       createdAt: now,
       updatedAt: now,
       lastLoginAt: null,
@@ -903,6 +1071,7 @@ async function startServer() {
         return;
       }
       next.cred = hashPassword(req.body.newPassword);
+      next.credVersion = (existing.credVersion ?? 0) + 1;
     }
 
     store.managers[idx] = next;
@@ -1289,16 +1458,30 @@ async function startServer() {
     res.json({ ok: true, mobile });
   });
 
+  // Periodic memory cleanup for expired rate-limit entries & mobile session locks
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [k, hits] of authAttempts.entries()) {
+      const fresh = hits.filter((t) => now - t < 15 * 60 * 1000);
+      if (fresh.length === 0) authAttempts.delete(k);
+      else authAttempts.set(k, fresh);
+    }
+    for (const [m, entry] of activeMobileSessions.entries()) {
+      if (entry.expiresAt <= now) activeMobileSessions.delete(m);
+    }
+  }, 10 * 60 * 1000);
+  if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
   app.post('/api/auth/session/release', (req, res) => {
     const rawMobile = typeof req.body?.mobile === 'string' ? req.body.mobile.replace(/\D/g, '') : '';
     const mobile = rawMobile.length > 10 ? rawMobile.slice(-10) : rawMobile;
     const sessionId = sanitizeText(req.body?.sessionId, 80);
-    if (!/^[6-9]\d{9}$/.test(mobile)) {
-      res.json({ ok: true });
+    if (!/^[6-9]\d{9}$/.test(mobile) || sessionId.length < 8) {
+      res.status(400).json({ ok: false, error: 'Valid mobile number and session ID required.' });
       return;
     }
     const existing = activeMobileSessions.get(mobile);
-    if (!existing || !sessionId || existing.sessionId === sessionId) {
+    if (existing && timingSafeTextEqual(existing.sessionId, sessionId)) {
       activeMobileSessions.delete(mobile);
     }
     res.json({ ok: true });
@@ -1345,13 +1528,25 @@ async function startServer() {
     createdAt: number;
   }
 
+  let registeredUsersCache: { value: StoredRegisteredUser[]; mtimeMs: number } | null = null;
+  let adminNotifsCache: { value: StoredAdminNotification[]; mtimeMs: number } | null = null;
+
   function readRegisteredUsers(): StoredRegisteredUser[] {
     ensureSafeDataPath(REGISTERED_USERS_FILE);
     try {
-      if (!fs.existsSync(REGISTERED_USERS_FILE)) return [];
+      if (!fs.existsSync(REGISTERED_USERS_FILE)) {
+        registeredUsersCache = null;
+        return [];
+      }
+      const stat = fs.statSync(REGISTERED_USERS_FILE);
+      if (registeredUsersCache && registeredUsersCache.mtimeMs === stat.mtimeMs) {
+        return registeredUsersCache.value;
+      }
       const raw = fs.readFileSync(REGISTERED_USERS_FILE, 'utf8');
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed?.users) ? parsed.users : [];
+      const list: StoredRegisteredUser[] = Array.isArray(parsed?.users) ? parsed.users : [];
+      registeredUsersCache = { value: list, mtimeMs: stat.mtimeMs };
+      return list;
     } catch {
       return [];
     }
@@ -1363,15 +1558,29 @@ async function startServer() {
     const tmpFile = `${REGISTERED_USERS_FILE}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify({ users }, null, 2), { mode: 0o600 });
     fs.renameSync(tmpFile, REGISTERED_USERS_FILE);
+    try {
+      registeredUsersCache = { value: users, mtimeMs: fs.statSync(REGISTERED_USERS_FILE).mtimeMs };
+    } catch {
+      registeredUsersCache = null;
+    }
   }
 
   function readAdminNotifs(): StoredAdminNotification[] {
     ensureSafeDataPath(ADMIN_NOTIFS_FILE);
     try {
-      if (!fs.existsSync(ADMIN_NOTIFS_FILE)) return [];
+      if (!fs.existsSync(ADMIN_NOTIFS_FILE)) {
+        adminNotifsCache = null;
+        return [];
+      }
+      const stat = fs.statSync(ADMIN_NOTIFS_FILE);
+      if (adminNotifsCache && adminNotifsCache.mtimeMs === stat.mtimeMs) {
+        return adminNotifsCache.value;
+      }
       const raw = fs.readFileSync(ADMIN_NOTIFS_FILE, 'utf8');
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+      const list: StoredAdminNotification[] = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+      adminNotifsCache = { value: list, mtimeMs: stat.mtimeMs };
+      return list;
     } catch {
       return [];
     }
@@ -1380,9 +1589,15 @@ async function startServer() {
   function writeAdminNotifs(notifications: StoredAdminNotification[]): void {
     ensureSafeDataPath(ADMIN_NOTIFS_FILE);
     fs.mkdirSync(DATA_DIR, { recursive: true });
+    const sliced = notifications.slice(0, 500);
     const tmpFile = `${ADMIN_NOTIFS_FILE}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify({ notifications: notifications.slice(0, 500) }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmpFile, JSON.stringify({ notifications: sliced }, null, 2), { mode: 0o600 });
     fs.renameSync(tmpFile, ADMIN_NOTIFS_FILE);
+    try {
+      adminNotifsCache = { value: sliced, mtimeMs: fs.statSync(ADMIN_NOTIFS_FILE).mtimeMs };
+    } catch {
+      adminNotifsCache = null;
+    }
   }
 
   function maskMobile(m: string): string {
@@ -1568,31 +1783,34 @@ async function startServer() {
     }
     const curr = users[idx];
     const now = Date.now();
+    const clampStep = (prevVal: number, raw: unknown, maxDelta = 10) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return prevVal;
+      const candidate = Math.floor(n);
+      if (candidate <= prevVal) return prevVal;
+      return Math.min(candidate, prevVal + maxDelta);
+    };
     const next: StoredRegisteredUser = {
       ...curr,
-      displayName: req.body?.displayName ? sanitizeText(req.body.displayName, 60) || curr.displayName : curr.displayName,
       onlineStatus:
         req.body?.onlineStatus === 'online' || req.body?.onlineStatus === 'in_match' || req.body?.onlineStatus === 'offline'
           ? req.body.onlineStatus
           : curr.onlineStatus,
-      wins: Number.isFinite(Number(req.body?.wins)) ? Math.max(curr.wins, Math.floor(Number(req.body.wins))) : curr.wins,
-      losses: Number.isFinite(Number(req.body?.losses)) ? Math.max(curr.losses, Math.floor(Number(req.body.losses))) : curr.losses,
-      gamesPlayed: Number.isFinite(Number(req.body?.gamesPlayed))
-        ? Math.max(curr.gamesPlayed, Math.floor(Number(req.body.gamesPlayed)))
-        : curr.gamesPlayed,
-      rushWins: Number.isFinite(Number(req.body?.rushWins)) ? Math.max(curr.rushWins, Math.floor(Number(req.body.rushWins))) : curr.rushWins,
-      snakeWins: Number.isFinite(Number(req.body?.snakeWins)) ? Math.max(curr.snakeWins, Math.floor(Number(req.body.snakeWins))) : curr.snakeWins,
-      teamWins: Number.isFinite(Number(req.body?.teamWins)) ? Math.max(curr.teamWins, Math.floor(Number(req.body.teamWins))) : curr.teamWins,
-      capturesTotal: Number.isFinite(Number(req.body?.capturesTotal))
-        ? Math.max(curr.capturesTotal, Math.floor(Number(req.body.capturesTotal)))
-        : curr.capturesTotal,
+      wins: clampStep(curr.wins, req.body?.wins),
+      losses: clampStep(curr.losses, req.body?.losses),
+      gamesPlayed: clampStep(curr.gamesPlayed, req.body?.gamesPlayed),
+      rushWins: clampStep(curr.rushWins, req.body?.rushWins),
+      snakeWins: clampStep(curr.snakeWins, req.body?.snakeWins),
+      teamWins: clampStep(curr.teamWins, req.body?.teamWins),
+      capturesTotal: clampStep(curr.capturesTotal, req.body?.capturesTotal, 50),
       lastSeenAt: now,
       updatedAt: now,
     };
     users[idx] = next;
     writeRegisteredUsers(users);
     broadcastAdminEvent('user_updated', { user: next }, 'users');
-    res.json({ ok: true, user: next });
+    // Return minimal acknowledgement only — never leak private PII from unauthenticated sync endpoint
+    res.json({ ok: true, uid: next.uid, updatedAt: now });
   });
 
   // Admin: Authenticated Real-Time SSE Stream (Bearer header — no tokens in URL)
@@ -1811,11 +2029,42 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.resolve(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
+
+  // Global error handler — prevents stack-trace or internal detail leaks
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const isJsonSyntax =
+      err instanceof SyntaxError && typeof (err as { status?: number }).status === 'number' && (err as { status?: number }).status === 400;
+    if (isJsonSyntax) {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      return;
+    }
+    if (!IS_PROD) {
+      console.error('[server error]', err instanceof Error ? err.message : 'Unknown error');
+    }
+    res.status(500).json({ error: 'Internal server error.' });
+  });
 
   const httpServer = http.createServer(app);
   attachMultiplayerServer(httpServer);

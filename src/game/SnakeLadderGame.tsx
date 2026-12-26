@@ -420,38 +420,7 @@ export function SnakeLadderGame({
     const t0 = window.setTimeout(() => {
       const actorCur = players[turnIdx];
       const startPos = actorCur.pos;
-      const hasBots = players.some((p) => p.isBot);
-      const isBetMatch = Boolean(isTournament && betAmount > 0 && hasBots);
-      let baseRoll = rollFairDice();
-
-      // Difficulty probability tuning vs Computer Bots:
-      // Bet ON: ~20% user win chance (Bot hunts ladders, avoids snakes).
-      // Bet OFF (Free): ~80% user win chance (User gets smoother climbs).
-      if (!isOnline && hasBots) {
-        const candidates = [1, 2, 3, 4, 5, 6].filter((r) => startPos + r <= 100);
-        if (candidates.length > 0) {
-          if (actorCur.isBot && isBetMatch && Math.random() < 0.45) {
-            const ladderHit = candidates.find((r) => boardLayout.ladders[startPos + r]);
-            const safeMax = [...candidates].reverse().find((r) => !boardLayout.snakes[startPos + r]);
-            baseRoll = ladderHit || safeMax || baseRoll;
-          } else if (actorCur.isBot && !isBetMatch && Math.random() < 0.45) {
-            const snakeHit = candidates.find((r) => boardLayout.snakes[startPos + r]);
-            const smallSafe = candidates.find((r) => !boardLayout.ladders[startPos + r]);
-            baseRoll = snakeHit || smallSafe || baseRoll;
-          } else if (!actorCur.isBot && isBetMatch && Math.random() < 0.35) {
-            const snakeHit = candidates.find((r) => boardLayout.snakes[startPos + r]);
-            if (snakeHit) baseRoll = snakeHit;
-            else baseRoll = Math.min(baseRoll, 2);
-          } else if (!actorCur.isBot && !isBetMatch && Math.random() < 0.38) {
-            const ladderHit = candidates.find((r) => boardLayout.ladders[startPos + r]);
-            if (ladderHit) baseRoll = ladderHit;
-            else if (boardLayout.snakes[startPos + baseRoll]) {
-              const safePick = candidates.find((r) => !boardLayout.snakes[startPos + r]);
-              if (safePick) baseRoll = safePick;
-            }
-          }
-        }
-      }
+      const baseRoll = rollFairDice();
 
       setDiceValue(baseRoll);
       setRolling(false);
@@ -524,7 +493,7 @@ export function SnakeLadderGame({
       stepNext();
     }, 380);
     timersRef.current.push(t0);
-  }, [animating, betAmount, boardLayout.ladders, boardLayout.snakes, isOnline, players, recordOutcomeOnce, rolling, triggerEmoji, turnCount, turnIdx, winner]);
+  }, [animating, boardLayout.ladders, boardLayout.snakes, isOnline, players, recordOutcomeOnce, rolling, triggerEmoji, turnCount, turnIdx, winner]);
 
   const handleRoll = useCallback(() => {
     if (rolling || animating || winner) return;

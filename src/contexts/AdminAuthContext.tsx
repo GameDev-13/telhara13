@@ -137,7 +137,7 @@ interface AdminAuthContextValue {
       newPassword: string;
     }
   ) => Promise<AdminApiResult<AdminTokenSession>>;
-  listManagers: () => Promise<AdminApiResult<{ managers: ManagedAccount[]; ownerAway: boolean; handoverNote: string; envConfigured: boolean; superAdminLoginId: string | null }>>;
+  listManagers: () => Promise<AdminApiResult<{ managers: ManagedAccount[]; ownerAway: boolean; handoverNote: string; envConfigured: boolean; superAdminLoginId: string | null; superAdminUpdatedAt?: number | null }>>;
   createManager: (input: {
     displayName: string;
     loginId: string;
@@ -277,6 +277,18 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
         const norm = normalizeSession(data.session);
         setToken(data.token);
         setSession(norm);
+        setStatus((prev) =>
+          prev
+            ? { ...prev, claimed: true, envConfigured: false }
+            : {
+                envConfigured: false,
+                claimed: true,
+                superAdminLoginId: null,
+                ownerAway: norm.ownerAway,
+                handoverNote: norm.handoverNote,
+                managerCount: 0,
+              }
+        );
         await refreshStatus();
         return { ok: true, data: norm };
       } catch {

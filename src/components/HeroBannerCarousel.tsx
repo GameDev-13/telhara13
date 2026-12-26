@@ -112,6 +112,8 @@ export function HeroBannerCarousel() {
             <img
               src={slide.image}
               alt={slide.alt}
+              loading={active ? 'eager' : 'lazy'}
+              decoding="async"
               referrerPolicy="no-referrer"
               className={`absolute inset-0 w-full h-full object-cover object-right transition-transform duration-[4500ms] ease-out ${
                 active ? 'scale-105' : 'scale-100'

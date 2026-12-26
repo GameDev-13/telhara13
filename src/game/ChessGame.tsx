@@ -150,15 +150,15 @@ function countTrapThreats(game: Chess, movingColor: Color): number {
 }
 
 /**
- * Tournament Bet match (`isBetMatch === true`): Very Hard varied trap-setting tactical AI (~20% user win rate).
- * Free / Classic match (`isBetMatch === false`): Relaxed casual AI (~80% user win rate in free Tournament).
+ * Tournament / Grandmaster match (`useHardAI === true`): Deep 2-ply tactical trap-setting AI.
+ * Free / Classic match (`useHardAI === false`): Relaxed casual AI.
  */
-function pickBotMove(game: Chess, difficulty: BotDifficulty, isBetMatch: boolean): Move | null {
+function pickBotMove(game: Chess, difficulty: BotDifficulty, useHardAI: boolean): Move | null {
   const moves = game.moves({ verbose: true });
   if (moves.length === 0) return null;
 
-  // Free / no-bet mode: relaxed play so user wins roughly 80% of matches
-  if (!isBetMatch) {
+  // Non-tournament / non-grandmaster mode: relaxed casual play
+  if (!useHardAI) {
     const scored = moves.map((m) => {
       game.move(m);
       let s = evaluateBoard(game);
@@ -273,11 +273,7 @@ function pickBotMove(game: Chess, difficulty: BotDifficulty, isBetMatch: boolean
   }
 
   scoredMoves.sort((a, b) => b.score - a.score);
-  const topScore = scoredMoves[0].score;
-  // Pick dynamically among near-optimal top moves (within 18 cp) for fresh variety without blundering
-  const nearTop = scoredMoves.filter((x) => topScore - x.score <= 18);
-  const pickPool = topScore > 50000 ? [scoredMoves[0]] : nearTop.slice(0, 3);
-  return pickPool[Math.floor(Math.random() * pickPool.length)].m;
+  return scoredMoves[0].m;
 }
 
 interface ChessGameProps {
@@ -490,10 +486,12 @@ export function ChessGame({
   useEffect(() => {
     if (!includeBot || winner || turn !== 'b' || slidingAnim) return;
     setBotThinking(true);
-    const thinkMs = 2000 + Math.floor(Math.random() * 2000); // 2 to 4 sec real thinking
+    const thinkMs = isTournament
+      ? 1100 + Math.floor(Math.random() * 900)
+      : 2000 + Math.floor(Math.random() * 2000);
     botTimerRef.current = window.setTimeout(() => {
-      const isBetMatch = isTournament && betAmount > 0;
-      const move = pickBotMove(chessRef.current, difficulty, isBetMatch);
+      const useHardAI = isTournament || difficulty === 'grandmaster';
+      const move = pickBotMove(chessRef.current, difficulty, useHardAI);
       setBotThinking(false);
       if (move) {
         animateAndApplyMove(move.from, move.to, (move.promotion as PieceSymbol) || 'q');
@@ -502,7 +500,7 @@ export function ChessGame({
     return () => {
       if (botTimerRef.current) window.clearTimeout(botTimerRef.current);
     };
-  }, [animateAndApplyMove, betAmount, difficulty, fen, includeBot, isTournament, slidingAnim, turn, winner]);
+  }, [animateAndApplyMove, difficulty, fen, includeBot, isTournament, slidingAnim, turn, winner]);
 
   const handleSquareClick = (sq: Square) => {
     if (winner || botThinking || pendingPromo || slidingAnim) return;

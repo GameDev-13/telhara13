@@ -80,6 +80,7 @@ export function AdminLayout() {
   const { authReady, firebaseUser, isAdmin, adminRole, signInWithGoogle, signOutUser, toasts, dismissToast, pushToast } = useApp();
   const {
     status,
+    statusLoading,
     session,
     hasPasswordSession,
     refreshStatus,
@@ -219,8 +220,14 @@ export function AdminLayout() {
   const handleClaimSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    if (password.length < 8) {
-      setFormError('Password must be at least 8 characters long.');
+    if (
+      password.length < 15 ||
+      password.length > 128 ||
+      !/[A-Za-z]/.test(password) ||
+      !/\d/.test(password) ||
+      !password.includes('@')
+    ) {
+      setFormError('Password must be 15+ characters with at least one letter, one number, and @.');
       return;
     }
     if (password !== confirmPassword) {
@@ -239,7 +246,7 @@ export function AdminLayout() {
     pushToast('Super Admin ID & Password saved securely!', 'success');
   };
 
-  if (!authReady) {
+  if (!authReady || (!canAccessPanel && status === null && statusLoading)) {
     return (
       <div className="min-h-screen admin-maroon flex items-center justify-center p-6">
         <p className="text-sm text-amber-200/85 font-display tracking-wide">Verifying admin credentials...</p>
@@ -280,9 +287,14 @@ export function AdminLayout() {
 
           {firebaseUser && !isAdmin && (
             <div className="rounded-2xl bg-rose-500/15 border border-rose-400/40 p-3.5 text-xs text-rose-100 flex items-center justify-between gap-3">
-              <span className="leading-snug">
-                Sirf authorized Owner Gmail hi Google Sign-In se Admin Panel khol sakta hai.
-              </span>
+              <div className="leading-snug min-w-0">
+                <p>Sirf authorized Owner Gmail hi Google Sign-In se Admin Panel khol sakta hai.</p>
+                {firebaseUser.email && (
+                  <p className="mt-1 text-[11px] font-mono text-rose-200/85 truncate">
+                    Current: {firebaseUser.email}
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={handleAdminLogout}
@@ -294,25 +306,16 @@ export function AdminLayout() {
           )}
 
           {needsFirstRunClaim && (
-            <div className="grid grid-cols-2 p-1 rounded-xl bg-black/35 border border-amber-400/20 text-xs">
-              <button
-                type="button"
-                onClick={() => { setAuthMode('claim'); setFormError(''); }}
-                className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
-                  authMode === 'claim' ? 'bg-amber-400 text-[#1c0308]' : 'text-amber-100/75'
-                }`}
-              >
-                First-Run Setup
-              </button>
-              <button
-                type="button"
-                onClick={() => { setAuthMode('login'); setFormError(''); }}
-                className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
-                  authMode === 'login' ? 'bg-amber-400 text-[#1c0308]' : 'text-amber-100/75'
-                }`}
-              >
-                ID / Password Login
-              </button>
+            <div className="rounded-xl bg-amber-400/10 border border-amber-400/30 px-3.5 py-2 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+              <span className="font-semibold">First-Time Setup Required</span>
+              <span className="text-[10px] font-mono text-amber-300/90">ONE-TIME</span>
+            </div>
+          )}
+
+          {!needsFirstRunClaim && status?.claimed && (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/30 px-3.5 py-2 text-[11px] text-emerald-200 flex items-center justify-between gap-2">
+              <span className="font-semibold">Super Admin Password Active</span>
+              <span className="text-[10px] font-mono text-emerald-300/90">LOGIN ONLY</span>
             </div>
           )}
 
@@ -344,17 +347,17 @@ export function AdminLayout() {
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-amber-200/85 mb-1">Create Password (min 8 chars) *</label>
+                <label className="block text-[11px] font-semibold text-amber-200/85 mb-1">Create Password (15+ chars: A-Z, 0-9, @) *</label>
                 <div className="relative">
                   <input
                     type={showPass ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={15}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="new-password"
                     className="w-full border rounded-xl px-3.5 py-2.5 pr-10 text-sm outline-none"
-                    placeholder="Strong password"
+                    placeholder="Min 15 chars with letter, number & @"
                   />
                   <button
                     type="button"
@@ -371,13 +374,30 @@ export function AdminLayout() {
                 <input
                   type={showPass ? 'text' : 'password'}
                   required
-                  minLength={8}
+                  minLength={15}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   autoComplete="new-password"
                   className="w-full border rounded-xl px-3.5 py-2.5 text-sm outline-none"
                   placeholder="Re-enter password"
                 />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-black/25 border border-amber-400/20 p-2.5 text-[10.5px]">
+                {[
+                  { ok: password.length >= 15, label: '15+ characters' },
+                  { ok: /[A-Za-z]/.test(password), label: 'Has letter (A-Z)' },
+                  { ok: /\d/.test(password), label: 'Has number (0-9)' },
+                  { ok: password.includes('@'), label: 'Has @ symbol' },
+                  { ok: Boolean(confirmPassword) && password === confirmPassword, label: 'Passwords match' },
+                ].map((rule) => (
+                  <span
+                    key={rule.label}
+                    className={`inline-flex items-center gap-1.5 ${rule.ok ? 'text-emerald-300' : 'text-amber-200/55'}`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${rule.ok ? 'bg-emerald-400' : 'bg-amber-200/35'}`} />
+                    {rule.label}
+                  </span>
+                ))}
               </div>
               {formError && <p className="text-xs text-rose-300 bg-rose-500/15 border border-rose-400/30 rounded-xl px-3 py-2">{formError}</p>}
               <button
@@ -386,8 +406,11 @@ export function AdminLayout() {
                 className="btn-3d-gold w-full py-3 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
-                {submitting ? 'Saving Securely...' : 'Create Super Admin Login'}
+                {submitting ? 'Saving Securely...' : 'Create Password & Unlock'}
               </button>
+              <p className="text-[10.5px] text-center text-amber-200/65 leading-snug">
+                Ek baar password banne ke baad yahan permanently sirf Login option dikhega. Password andar panel se kabhi bhi change kar sakte hain.
+              </p>
             </form>
           ) : (
             <form onSubmit={handleLoginSubmit} className="space-y-3">
@@ -534,6 +557,15 @@ export function AdminLayout() {
         </nav>
 
         <div className="p-3.5 border-t border-amber-400/20 space-y-2">
+          {isEffectiveSuperAdmin && (
+            <Link
+              to="/admin/roles"
+              className="w-full py-2 rounded-xl text-xs font-semibold border border-amber-400/35 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20 inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+              Change Password
+            </Link>
+          )}
           <button
             type="button"
             onClick={handleAdminLogout}
@@ -775,10 +807,20 @@ export function AdminLayout() {
                 );
               })}
             </div>
+            {isEffectiveSuperAdmin && (
+              <Link
+                to="/admin/roles"
+                onClick={() => setDrawerOpen(false)}
+                className="mt-3 py-2 rounded-xl text-xs font-semibold border border-amber-400/35 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20 inline-flex items-center justify-center gap-1.5"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+                Change Password
+              </Link>
+            )}
             <button
               type="button"
               onClick={handleAdminLogout}
-              className="mt-3 py-2 rounded-xl text-xs font-semibold border border-rose-400/35 bg-rose-500/15 text-rose-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="mt-2 py-2 rounded-xl text-xs font-semibold border border-rose-400/35 bg-rose-500/15 text-rose-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
               Logout Admin

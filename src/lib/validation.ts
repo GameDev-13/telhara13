@@ -19,14 +19,19 @@ export const FIELD_LIMITS = {
 };
 
 export function sanitizeText(value: string, maxLen: number): string {
-  return value.trim().slice(0, maxLen);
+  // Remove null bytes and non-printable ASCII control characters (except newline/tab)
+  return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, maxLen);
 }
 
+const SAFE_RASTER_DATA_URI = /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
 export function isSafeHttpUrl(url: string): boolean {
-  if (!url.trim()) return true;
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  if (SAFE_RASTER_DATA_URI.test(trimmed)) return true;
   try {
-    const parsed = new URL(url.trim());
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'data:';
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
   }

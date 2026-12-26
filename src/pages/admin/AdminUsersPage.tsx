@@ -23,6 +23,7 @@ import {
   type EnterpriseAdminStore,
 } from '../../lib/adminStore';
 import { formatCoins } from '../../lib/validation';
+import { useDebounce } from '../../hooks/useDebounce';
 import type { UserProfile } from '../../types';
 
 interface UnifiedAdminUser extends UserProfile {
@@ -80,7 +81,10 @@ export function AdminUsersPage() {
   const [firestoreUsers, setFirestoreUsers] = useState<UserProfile[]>([]);
   const [store, setStore] = useState<EnterpriseAdminStore>(() => loadEnterpriseAdminStore());
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounce(search, 300);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 20;
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -122,18 +126,31 @@ export function AdminUsersPage() {
     return Array.from(map.values()).sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0));
   }, [firestoreUsers, registeredUsers]);
 
-  const filtered = users.filter((u) => {
-    if (statusFilter !== 'all' && u.status !== statusFilter) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      u.displayName.toLowerCase().includes(q) ||
-      u.referralCode.toLowerCase().includes(q) ||
-      (u.referredBy || '').toLowerCase().includes(q) ||
-      (u.mobile || '').toLowerCase().includes(q) ||
-      u.uid.toLowerCase().includes(q)
-    );
-  });
+  const filtered = useMemo(() => {
+    const q = debouncedSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (statusFilter !== 'all' && u.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        u.displayName.toLowerCase().includes(q) ||
+        u.referralCode.toLowerCase().includes(q) ||
+        (u.referredBy || '').toLowerCase().includes(q) ||
+        (u.mobile || '').toLowerCase().includes(q) ||
+        u.uid.toLowerCase().includes(q)
+      );
+    });
+  }, [users, statusFilter, debouncedSearch]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedUsers = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage]
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [debouncedSearch, statusFilter]);
 
   const handleCopyUid = (uid: string) => {
     navigator.clipboard?.writeText(uid).catch(() => {});
@@ -267,7 +284,11 @@ export function AdminUsersPage() {
 
       <div className="glass-panel rounded-3xl p-5">
         {loading && users.length === 0 ? (
-          <p className="text-xs text-amber-200/70 py-8 text-center">Loading players...</p>
+          <div className="space-y-3 py-4 animate-pulse" role="status" aria-label="Loading players">
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="h-12 rounded-xl bg-white/[0.05] border border-white/10" />
+            ))}
+          </div>
         ) : filtered.length === 0 ? (
           <p className="text-xs text-amber-200/70 py-8 text-center">
             No registered players found yet. New registrations from any device appear here instantly.
@@ -288,7 +309,7 @@ export function AdminUsersPage() {
                 </tr>
               </thead>
               <tbody className="divide-y">
-                {filtered.map((u) => {
+                {pagedUsers.map((u) => {
                   const vip = computeVipLevel((u.gamesPlayed || 0) * 50, store.vipTiers);
                   const suspReason = store.suspensionReasons[u.uid]?.reason;
                   return (
@@ -393,6 +414,34 @@ export function AdminUsersPage() {
                 })}
               </tbody>
             </table>
+            {totalPages > 1 && (
+              <div className="mt-4 pt-3 border-t border-amber-400/15 flex items-center justify-between text-xs text-amber-200/80">
+                <span>
+                  Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of {filtered.length}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1 rounded-lg border border-amber-400/30 bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    Previous
+                  </button>
+                  <span className="font-mono text-[11px] text-amber-300">
+                    {safePage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-3 py-1 rounded-lg border border-amber-400/30 bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
